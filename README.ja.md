@@ -11,7 +11,7 @@ Claude Code の mod(プラグイン)を集めたリポジトリです。mod は�
 | mod | 内容 |
 | --- | --- |
 | [`usage-status`](./mods/usage-status/README.ja.md) | 5時間枠と1週間枠の使用量制限、およびセッションのトークン使用量を、モード行の下にゲージで常時表示する。50%以上は黄、80%以上は赤で表示する |
-| [`compact-assist`](./mods/compact-assist/README.ja.md) | コンテキスト使用率が70%に達したら、合図とボタンを表示する。ボタンを押すと、メモを書き出してから compact を実行する |
+| [`compact-assist`](./mods/compact-assist/README.ja.md) | コンテキスト使用率が60%に達したら(変更できる)、合図とボタンを表示する。ボタンを押すと、メモを書き出してから compact を実行する |
 | [`session-rm`](./mods/session-rm/README.ja.md) | 現在のプロジェクトのセッションをペインに一覧表示する(`/session-rm`)。選んだ1件を、関連データごと削除する |
 
 ## インストール

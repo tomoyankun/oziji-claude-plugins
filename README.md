@@ -11,7 +11,7 @@ This repository is a Claude Code marketplace. Install a mod with `/plugin instal
 | Mod | Description |
 | --- | --- |
 | [`usage-status`](./mods/usage-status/README.md) | Always shows the 5-hour and 1-week usage limits and the session token usage as gauges below the mode line. A gauge turns yellow at 50% and red at 80%. |
-| [`compact-assist`](./mods/compact-assist/README.md) | Shows a cue and a button when context usage reaches 70%. The button writes a memo, then runs compact. |
+| [`compact-assist`](./mods/compact-assist/README.md) | Shows a cue and a button when context usage reaches 60% (changeable). The button writes a memo, then runs compact. |
 | [`session-rm`](./mods/session-rm/README.md) | Lists the sessions of the current project in a pane (`/session-rm`). Deletes the one you pick, with its related data. |
 
 ## Install

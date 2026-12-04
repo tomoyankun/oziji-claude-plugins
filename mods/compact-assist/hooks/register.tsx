@@ -4,14 +4,168 @@ import type { EngineInterface, Register } from 'claude-code'
 const percentAtom = atom({ plugin: 'compact-assist', key: 'percent' } as const, 0)
 // A flag: run compact after the button's memo turn ends.
 const pendingAtom = atom({ plugin: 'compact-assist', key: 'pending' } as const, false)
+// The memo file's mtime when the button was pressed. 0: the file did not exist.
+const memoMtimeAtom = atom({ plugin: 'compact-assist', key: 'memoMtime' } as const, 0)
+// Counts the threshold changes made by /compact-assist N in this session.
+// session.start applies the value it read only when no change happened during the read.
+const changesAtom = atom({ plugin: 'compact-assist', key: 'changes' } as const, 0)
 
-export const ACT_PERCENT = 70
+export const DEFAULT_THRESHOLD = 60
+// 0 means "not loaded yet", -1 "loading". The cue stays hidden until the saved value is read.
+const thresholdAtom = atom({ plugin: 'compact-assist', key: 'threshold' } as const, 0)
+export const SETTINGS_FILE = '.claude/compact-assist.json'
 export const COMPACT_INSTRUCTIONS = (path: string): string =>
   `Keep the decisions and the open tasks. Tell the model to read ${path} first when the session resumes.`
 export const MEMO_PATH = '~/.claude/compact-memo.md'
 
-export const noticeOf = (percent: number): string | undefined =>
-  percent >= ACT_PERCENT ? `context ${percent}%:` : undefined
+export const noticeOf = (percent: number, threshold: number = DEFAULT_THRESHOLD): string | undefined =>
+  threshold >= 1 && percent >= threshold ? `context ${percent}%:` : undefined
+
+// Returns an integer from 1 to 100. Returns undefined for any other input.
+export const parseThreshold = (args: string): number | undefined => {
+  const word = args.normalize('NFKC').trim().replace(/\s*%$/, '')
+
+  if (!/^\d+$/.test(word)) {
+    return undefined
+  }
+
+  const value = Number(word)
+
+  return value >= 1 && value <= 100 ? value : undefined
+}
+
+// undefined: HOME is not set.
+// Falls back to USERPROFILE for native Windows, where HOME is usually not set.
+const homeOf = async ($: EngineInterface): Promise<string | undefined> =>
+  (await $.env.get('HOME').catch(() => undefined)) ||
+  (await $.env.get('USERPROFILE').catch(() => undefined)) ||
+  undefined
+
+const settingsPath = async ($: EngineInterface): Promise<string | undefined> => {
+  const home = await homeOf($)
+
+  return home === undefined ? undefined : `${home}/${SETTINGS_FILE}`
+}
+
+const memoPathOf = async ($: EngineInterface): Promise<string | undefined> => {
+  const home = await homeOf($)
+
+  return home === undefined ? undefined : `${home}/.claude/compact-memo.md`
+}
+
+export const isSettings = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
+// undefined: the file exists but cannot be read or is not a JSON object. A missing file is {}.
+const readSettings = async ($: EngineInterface, path: string): Promise<Record<string, unknown> | undefined> => {
+  const exists = await $.fs.exists(path).catch(() => undefined)
+
+  if (exists === false) {
+    return {}
+  }
+
+  if (exists === undefined) {
+    return undefined
+  }
+
+  try {
+    const saved: unknown = JSON.parse(await $.fs.read(path))
+
+    return isSettings(saved) ? saved : undefined
+  } catch {
+    return undefined
+  }
+}
+
+// problem: why the saved value could not be used. undefined when there is no problem.
+type Loaded = { threshold: number; problem: string | undefined }
+
+const readThreshold = async ($: EngineInterface): Promise<Loaded> => {
+  const path = await settingsPath($)
+
+  if (path === undefined) {
+    return { threshold: DEFAULT_THRESHOLD, problem: 'HOME is not set' }
+  }
+
+  const saved = await readSettings($, path)
+
+  if (saved === undefined) {
+    return { threshold: DEFAULT_THRESHOLD, problem: `${path} is not a valid JSON object. Fix or delete it` }
+  }
+
+  const threshold = saved.threshold === undefined ? undefined : parseThreshold(String(saved.threshold))
+
+  if (saved.threshold !== undefined && threshold === undefined) {
+    return { threshold: DEFAULT_THRESHOLD, problem: `threshold in ${path} is not an integer from 1 to 100` }
+  }
+
+  return { threshold: threshold ?? DEFAULT_THRESHOLD, problem: undefined }
+}
+
+const problemToast = ($: EngineInterface, problem: string): void => {
+  void $.ui.toast(`compact-assist: using ${DEFAULT_THRESHOLD}%: ${problem}`)
+}
+
+// Loads the threshold once when it is still unloaded (0). Another caller that sees -1 does nothing.
+const loadThresholdIfUnset = async ($: EngineInterface): Promise<void> => {
+  let isMine = false
+  await update($, thresholdAtom, current => {
+    isMine = current === 0
+
+    return isMine ? -1 : current
+  })
+
+  if (!isMine) {
+    return
+  }
+
+  const loaded = await readThreshold($).catch(() => ({ threshold: DEFAULT_THRESHOLD, problem: undefined }))
+  let isApplied = false
+  await update($, thresholdAtom, current => {
+    isApplied = current === -1
+
+    return isApplied ? loaded.threshold : current
+  })
+
+  if (isApplied && loaded.problem !== undefined) {
+    problemToast($, loaded.problem)
+  }
+}
+
+// Returns an error message, or undefined when saved.
+const saveThreshold = async ($: EngineInterface, value: number): Promise<string | undefined> => {
+  const path = await settingsPath($)
+
+  if (path === undefined) {
+    return 'HOME is not set'
+  }
+
+  // Write only while the file is at the version that was read. Retry when another session wrote in between.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const stat = await $.fs.stat(path).catch(() => undefined)
+    const version = stat?.version ?? 0
+    const current = await readSettings($, path)
+
+    if (current === undefined) {
+      return `${path} is not a valid JSON object. Fix or delete it`
+    }
+
+    const written = await $.fs
+      .write(path, JSON.stringify({ ...current, threshold: value }), { ifVersion: version })
+      .catch((error: unknown) => String(error))
+
+    if (typeof written === 'string') {
+      return written
+    }
+
+    // An engine before ifVersion answers nothing: the plain write has landed.
+    if (written === undefined || written.isSet) {
+      return undefined
+    }
+  }
+
+  return 'another session kept changing the file'
+}
 
 export const memoPrompt = (path: string): string => `Write the content of this session to the file ${path}. Use the Write tool and give the absolute path. Overwrite the file if it exists. Use these four headings, with bullet points under each.
 
@@ -37,9 +191,24 @@ const refreshPercent = async ($: EngineInterface): Promise<void> => {
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
+    // Also runs again on /clear, resume, /reload-plugins and hot reload. Until the first read ends, the threshold is 0 and the cue is hidden.
+    const changesBefore = await read($, changesAtom)
+    const loaded = await readThreshold($)
+
+    if ((await read($, changesAtom)) === changesBefore) {
+      await update($, thresholdAtom, () => loaded.threshold)
+
+      if (loaded.problem !== undefined) {
+        problemToast($, loaded.problem)
+      }
+    }
     await $.command.register({
       name: 'compact-memo',
       description: `Writes decisions and open tasks to ${MEMO_PATH}. Run it before /compact`,
+    })
+    await $.command.register({
+      name: 'compact-assist',
+      description: `Sets the context usage (%) at which the cue appears (default ${DEFAULT_THRESHOLD}; no args shows the current value)`,
     })
     const usage = await $.session.usage()
     await update($, percentAtom, () => usage.context.percent ?? 0)
@@ -62,13 +231,45 @@ export const register: Register = on => {
     return result
   })
 
+  on('command.run', { command: 'compact-assist' }, async ($, e) => {
+    if (e.args.trim() === '') {
+      const loaded = await readThreshold($)
+      const stored = await read($, thresholdAtom)
+      const current = stored >= 1 ? stored : loaded.threshold
+      const note = loaded.problem === undefined ? '' : ` The saved value is not used: ${loaded.problem}.`
+
+      return { text: `The cue appears at ${current}% context usage or more.${note}` }
+    }
+
+    const value = parseThreshold(e.args)
+
+    if (value === undefined) {
+      return { text: 'Give an integer from 1 to 100. Example: /compact-assist 50' }
+    }
+
+    await update($, changesAtom, n => n + 1)
+    await update($, thresholdAtom, () => value)
+    const error = await saveThreshold($, value)
+
+    return {
+      text:
+        error === undefined
+          ? `The cue now appears at ${value}% or more. Saved. Other open sessions use it from their next session start (new, /clear, or resume).`
+          : `The cue now appears at ${value}% or more until the next session start (/clear or resume) or plugin reload. Not saved: ${error}.`,
+    }
+  })
+
   on('command.run', { command: 'compact-memo' }, async $ => {
-    const home = await $.env.get('HOME')
+    const path = await memoPathOf($)
+
+    if (path === undefined) {
+      return { text: 'Cannot write the memo: HOME is not set.' }
+    }
 
     // Passed as a hidden message. The model reads it at the start of the next turn.
     return {
       text: `Ready to write the memo to ${MEMO_PATH}. Send any message, and the model starts writing. When it finishes, run /compact.`,
-      context: [memoPrompt(`${home}/.claude/compact-memo.md`)],
+      context: [memoPrompt(path)],
     }
   })
 
@@ -86,11 +287,20 @@ export const register: Register = on => {
       return result
     }
 
-    const home = await $.env.get('HOME')
-    const path = `${home}/.claude/compact-memo.md`
+    const path = await memoPathOf($)
+
+    if (path === undefined) {
+      void $.ui.toast('compact-memo: HOME is not set, so compact was cancelled')
+
+      return result
+    }
+
+    const before = await read($, memoMtimeAtom)
+    const after = await $.fs.stat(path).then(stat => stat.mtimeMs).catch(() => 0)
     const hasMemo = await $.fs.read(path).then(text => text.trim().length > 0).catch(() => false)
 
-    if (!hasMemo) {
+    // An old memo from an earlier run does not count. The file must have changed in this turn.
+    if (!hasMemo || after <= before) {
       void $.ui.toast('compact-memo: The memo was not written, so compact was cancelled')
 
       return result
@@ -110,7 +320,14 @@ export const register: Register = on => {
 
   // Add one compact cue line below the mode line (PromptHint).
   on('ui.render', { component: 'PromptHint' }, async ($, e, next) => {
-    const notice = noticeOf(await read($, percentAtom))
+    const threshold = await read($, thresholdAtom)
+
+    // A load path that skipped session.start leaves 0. Load it here so the cue still works.
+    if (threshold === 0) {
+      void loadThresholdIfUnset($).catch(() => undefined)
+    }
+
+    const notice = noticeOf(await read($, percentAtom), threshold)
     const original = await next(e)
 
     if (notice === undefined) {
@@ -128,11 +345,24 @@ export const register: Register = on => {
             key="memo"
             label="Save a memo and run /compact"
             onPress={() => {
-              void update($, pendingAtom, () => true)
-              void $.env
-                .get('HOME')
-                .then(home => $.prompt.submit({ text: memoPrompt(`${home}/.claude/compact-memo.md`), asUser: true }))
-                .catch(error => $.ui.toast(`compact-memo: send failed: ${String(error)}`))
+              void memoPathOf($)
+                .then(async path => {
+                  if (path === undefined) {
+                    void $.ui.toast('compact-memo: HOME is not set, so the memo cannot be written')
+
+                    return
+                  }
+
+                  const mtime = await $.fs.stat(path).then(stat => stat.mtimeMs).catch(() => 0)
+                  await update($, memoMtimeAtom, () => mtime)
+                  await update($, pendingAtom, () => true)
+                  await $.prompt.submit({ text: memoPrompt(path), asUser: true })
+                })
+                .catch(error => {
+                  // A failed send must not leave the flag set, or the next ordinary turn would run compact.
+                  void update($, pendingAtom, () => false)
+                  void $.ui.toast(`compact-memo: send failed: ${String(error)}`)
+                })
             }}
           />
         </Box>
