@@ -61,13 +61,15 @@ mod の API の書き方は `plugin-authoring` スキルに従う。
 
 ### 音と通知
 
+この節の内容は、削除済みの mod(notify-on-wait)の作業で得た。現在のコードでは検証できない。使う前に、`types/index.d.ts` と実機で確認する。
+
 - `$.audio.play` は mac でしか鳴らない。`$.process.run` で OS ごとのコマンドを呼ぶ(WSL は `powershell.exe`、mac は `afplay`、Linux は `paplay` か `aplay`)。
 - `$.ui.notify` は、tmux・VS Code・WSL の環境で `no-channel` になる。通知手段として当てにしない。
 - チームメイトの質問は、親では `AskUserQuestion` の許可確認として届く。このとき `classic.PermissionRequest` と `classic.Elicitation` は発火しない。親自身の待ちでは、この2つも発火する。検知には `classic.Notification` も使う。
 
 ### 点滅と表示
 
-以下の数値は、session-rm と notify-on-wait の作業時点の値である。使う前に、`types/index.d.ts` と実機で確認する。
+以下の数値は、削除済みの mod(notify-on-wait)と session-rm の作業時点の値である。現在のコードでは検証できない。使う前に、`types/index.d.ts` と実機で確認する。
 
 - プロンプト上の帯とステータスラインは、質問のダイアログが出ている間は見えない。
 - トーストを短い間隔で出し続けると、積み重なる(`+5 more`)。
