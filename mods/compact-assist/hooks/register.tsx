@@ -5,13 +5,45 @@ const percentAtom = atom({ plugin: 'compact-assist', key: 'percent' } as const, 
 // A flag: run compact after the button's memo turn ends.
 const pendingAtom = atom({ plugin: 'compact-assist', key: 'pending' } as const, false)
 
-export const ACT_PERCENT = 70
+export const DEFAULT_THRESHOLD = 60
+const thresholdAtom = atom({ plugin: 'compact-assist', key: 'threshold' } as const, DEFAULT_THRESHOLD)
+export const SETTINGS_FILE = '.claude/compact-assist.json'
 export const COMPACT_INSTRUCTIONS = (path: string): string =>
   `Keep the decisions and the open tasks. Tell the model to read ${path} first when the session resumes.`
 export const MEMO_PATH = '~/.claude/compact-memo.md'
 
-export const noticeOf = (percent: number): string | undefined =>
-  percent >= ACT_PERCENT ? `context ${percent}%:` : undefined
+export const noticeOf = (percent: number, threshold: number = DEFAULT_THRESHOLD): string | undefined =>
+  percent >= threshold ? `context ${percent}%:` : undefined
+
+// Returns an integer from 1 to 100. Returns undefined for any other input.
+export const parseThreshold = (args: string): number | undefined => {
+  const word = args.normalize('NFKC').trim().replace(/\s*%$/, '')
+
+  if (!/^\d+$/.test(word)) {
+    return undefined
+  }
+
+  const value = Number(word)
+
+  return value >= 1 && value <= 100 ? value : undefined
+}
+
+const readSettings = async ($: EngineInterface): Promise<Record<string, unknown>> => {
+  try {
+    const home = await $.env.get('HOME')
+    const saved = JSON.parse(await $.fs.read(`${home}/${SETTINGS_FILE}`))
+
+    return typeof saved === 'object' && saved !== null ? saved : {}
+  } catch {
+    return {}
+  }
+}
+
+const readThreshold = async ($: EngineInterface): Promise<number> => {
+  const saved = await readSettings($)
+
+  return parseThreshold(String(saved.threshold)) ?? DEFAULT_THRESHOLD
+}
 
 export const memoPrompt = (path: string): string => `Write the content of this session to the file ${path}. Use the Write tool and give the absolute path. Overwrite the file if it exists. Use these four headings, with bullet points under each.
 
@@ -37,9 +69,16 @@ const refreshPercent = async ($: EngineInterface): Promise<void> => {
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
+    // Read the saved threshold first, so the cue never compares against the default.
+    const threshold = await readThreshold($)
+    await update($, thresholdAtom, () => threshold)
     await $.command.register({
       name: 'compact-memo',
       description: `Writes decisions and open tasks to ${MEMO_PATH}. Run it before /compact`,
+    })
+    await $.command.register({
+      name: 'compact-assist',
+      description: `Sets the context usage (%) at which the cue appears (default ${DEFAULT_THRESHOLD}; no args shows the current value)`,
     })
     const usage = await $.session.usage()
     await update($, percentAtom, () => usage.context.percent ?? 0)
@@ -60,6 +99,32 @@ export const register: Register = on => {
     $.clock.after(500, () => refreshPercent($))
 
     return result
+  })
+
+  on('command.run', { command: 'compact-assist' }, async ($, e) => {
+    if (e.args.trim() === '') {
+      return { text: `The cue appears at ${await read($, thresholdAtom)}% context usage or more.` }
+    }
+
+    const value = parseThreshold(e.args)
+
+    if (value === undefined) {
+      return { text: 'Give an integer from 1 to 100. Example: /compact-assist 50' }
+    }
+
+    await update($, thresholdAtom, () => value)
+    const home = await $.env.get('HOME')
+    const current = await readSettings($)
+    const saved = await $.fs.write(`${home}/${SETTINGS_FILE}`, JSON.stringify({ ...current, threshold: value })).then(
+      () => true,
+      () => false,
+    )
+
+    return {
+      text: saved
+        ? `The cue now appears at ${value}% or more. Saved. Other open sessions use it from their next session start (new, /clear, or resume).`
+        : `The cue now appears at ${value}% or more in this session. Saving failed.`,
+    }
   })
 
   on('command.run', { command: 'compact-memo' }, async $ => {
@@ -110,7 +175,7 @@ export const register: Register = on => {
 
   // Add one compact cue line below the mode line (PromptHint).
   on('ui.render', { component: 'PromptHint' }, async ($, e, next) => {
-    const notice = noticeOf(await read($, percentAtom))
+    const notice = noticeOf(await read($, percentAtom), await read($, thresholdAtom))
     const original = await next(e)
 
     if (notice === undefined) {
