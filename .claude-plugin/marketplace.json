@@ -19,11 +19,6 @@
       "description": "Shows a compact cue below the mode line when context usage reaches 70%. /compact-memo writes a memo."
     },
     {
-      "name": "notify-on-wait",
-      "source": "./mods/notify-on-wait",
-      "description": "Plays a 0.3-second sound and blinks a band and a pane until answered when a permission prompt or a model question appears."
-    },
-    {
       "name": "session-rm",
       "source": "./mods/session-rm",
       "description": "Lists the sessions of this project in a pane. Deletes the one you pick, with its related data."

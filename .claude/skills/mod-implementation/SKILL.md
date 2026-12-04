@@ -59,19 +59,8 @@ mod の API の書き方は `plugin-authoring` スキルに従う。
 - `on()` のイベント名は、文字列リテラルで書く。変数やループで渡さない。
 - `register` の中で宣言した関数に `$` を渡さない。関数はファイル先頭で宣言する。
 
-### 音と通知
+### 画面の文言
 
-- `$.audio.play` は mac でしか鳴らない。`$.process.run` で OS ごとのコマンドを呼ぶ(WSL は `powershell.exe`、mac は `afplay`、Linux は `paplay` か `aplay`)。
-- `$.ui.notify` は、tmux・VS Code・WSL の環境で `no-channel` になる。通知手段として当てにしない。
-- チームメイトの質問は、親では `AskUserQuestion` の許可確認として届く。このとき `classic.PermissionRequest` と `classic.Elicitation` は発火しない。親自身の待ちでは、この2つも発火する。検知には `classic.Notification` も使う。
-
-### 点滅と表示
-
-以下の数値は、session-rm と notify-on-wait の作業時点の値である。使う前に、`types/index.d.ts` と実機で確認する。
-
-- プロンプト上の帯とステータスラインは、質問のダイアログが出ている間は見えない。
-- トーストを短い間隔で出し続けると、積み重なる(`+5 more`)。
-- ペインは、端末の幅が110桁以上のときだけ開く。tmux でチームメイトを分割すると、親が狭くなり、ペインが開かない。
 - mod が画面に出す文言と、スラッシュコマンドの出力は、英語にする。現在の `mods/*/hooks/register.tsx` には、日本語の文字列がない。日本語の説明は `README.ja.md` に残す。ユーザーへの報告は、CLAUDE.md に従い日本語にする。
 
 ### ペインと `Select`
