@@ -1,5 +1,5 @@
 declare module 'claude-code' {
   interface PluginState {
-    'compact-assist': { percent: number; pending: boolean; threshold: number }
+    'compact-assist': { percent: number; pending: boolean; threshold: number; memoMtime: number; changes: number }
   }
 }

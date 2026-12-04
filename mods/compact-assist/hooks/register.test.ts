@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { noticeOf, parseThreshold } from './register'
+import { isSettings, noticeOf, parseThreshold } from './register'
 
 test('shows no notice under the default 60%', () => {
   expect(noticeOf(59)).toBeUndefined()
@@ -24,4 +24,15 @@ test('parses an integer from 1 to 100', () => {
   expect(parseThreshold('101')).toBeUndefined()
   expect(parseThreshold('abc')).toBeUndefined()
   expect(parseThreshold('')).toBeUndefined()
+})
+
+test('hides the notice while the threshold is not loaded (0)', () => {
+  expect(noticeOf(99, 0)).toBeUndefined()
+})
+
+test('accepts only a JSON object as settings', () => {
+  expect(isSettings({ threshold: 50 })).toBe(true)
+  expect(isSettings([50])).toBe(false)
+  expect(isSettings(null)).toBe(false)
+  expect(isSettings(50)).toBe(false)
 })
