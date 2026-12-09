@@ -1,11 +1,15 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, SessionMessage } from 'claude-code'
 
 const percentAtom = atom({ plugin: 'compact-assist', key: 'percent' } as const, 0)
 // A flag: run compact after the button's memo turn ends.
 const pendingAtom = atom({ plugin: 'compact-assist', key: 'pending' } as const, false)
-// The memo file's mtime when the button was pressed. 0: the file did not exist.
+// The memo file's mtime when the button was pressed or /compact-memo ran. 0: the file did not exist.
 const memoMtimeAtom = atom({ plugin: 'compact-assist', key: 'memoMtime' } as const, 0)
+// A flag: attach the memo to the next /compact or button compaction of the main conversation.
+const attachAtom = atom({ plugin: 'compact-assist', key: 'attach' } as const, false)
+// The memo file's mtime right after this session's Write or Edit tool wrote it. 0: not written by this session.
+const ownWriteAtom = atom({ plugin: 'compact-assist', key: 'ownWrite' } as const, 0)
 // Counts the threshold changes made by /compact-assist N in this session.
 // session.start applies the value it read only when no change happened during the read.
 const changesAtom = atom({ plugin: 'compact-assist', key: 'changes' } as const, 0)
@@ -15,7 +19,7 @@ export const DEFAULT_THRESHOLD = 60
 const thresholdAtom = atom({ plugin: 'compact-assist', key: 'threshold' } as const, 0)
 export const SETTINGS_FILE = '.claude/compact-assist.json'
 export const COMPACT_INSTRUCTIONS = (path: string): string =>
-  `Keep the decisions and the open tasks. Tell the model to read ${path} first when the session resumes.`
+  `Keep the decisions and the open tasks. A memo from ${path} may be added after the summary.`
 export const MEMO_PATH = '~/.claude/compact-memo.md'
 
 export const noticeOf = (percent: number, threshold: number = DEFAULT_THRESHOLD): string | undefined =>
@@ -167,6 +171,93 @@ const saveThreshold = async ($: EngineInterface, value: number): Promise<string 
   return 'another session kept changing the file'
 }
 
+// The most characters of the memo that are attached. A longer memo is cut.
+export const MEMO_LIMIT = 20000
+
+// The message added after the summary. The model reads it in the next turn.
+export const memoMessage = (path: string, memo: string): SessionMessage => {
+  const text = memo.trim()
+  const body = text.length > MEMO_LIMIT ? `${text.slice(0, MEMO_LIMIT)}\n\n(The memo was cut at ${MEMO_LIMIT} characters.)` : text
+
+  return {
+    role: 'user',
+    text: `The memo written before the compaction (${path}). It was written before the summary above. Where the memo and the summary or the later messages differ, the summary and the later messages are correct.\n\n${body}`,
+    toolUses: [],
+  }
+}
+
+// Puts the memo right after the summary, the first message. Kept messages come after the memo.
+export const withMemo = (messages: readonly SessionMessage[], memo: SessionMessage): SessionMessage[] =>
+  messages.length === 0 ? [memo] : [messages[0]!, memo, ...messages.slice(1)]
+
+// true: the memo has text, changed after the request, and is the file this session's Write or Edit tool wrote.
+export const isFreshMemo = (memo: string, before: number, after: number, ownWrite: number): boolean =>
+  memo.trim().length > 0 && after > before && after === ownWrite
+
+// Compares two spellings of a path. Windows paths mix separators and ignore case.
+export const samePath = (a: string, b: string): boolean => {
+  const norm = (path: string): string => {
+    const slashed = path.replace(/\\/g, '/').replace(/\/{2,}/g, '/')
+
+    return /^[A-Za-z]:\//.test(slashed) ? slashed.toLowerCase() : slashed
+  }
+
+  return norm(a) === norm(b)
+}
+
+// After this session's Write or Edit tool wrote the memo, records the memo's mtime.
+const recordOwnWrite = async ($: EngineInterface, filePath: string): Promise<void> => {
+  if (!(await read($, attachAtom))) {
+    return
+  }
+
+  const path = await memoPathOf($)
+
+  if (path !== undefined && samePath(filePath, path)) {
+    const mtime = await $.fs.stat(path).then(stat => stat.mtimeMs).catch(() => undefined)
+
+    if (mtime !== undefined) {
+      await update($, ownWriteAtom, () => mtime)
+    }
+  }
+}
+
+// After the button's compaction, adds the memo as a row the model reads in the next turn.
+const appendMemo = async ($: EngineInterface, path: string): Promise<void> => {
+  const memo = await freshMemo($, path).catch(() => undefined)
+
+  if (memo === undefined) {
+    void $.ui.toast('compact-memo: no new memo, so the memo was not attached')
+
+    return
+  }
+
+  const appended = await $.session.append({
+    message: { type: 'user', content: [{ type: 'text', text: memoMessage(path, memo).text }] },
+  })
+
+  if ('deny' in appended && appended.deny !== undefined) {
+    void $.ui.toast(`compact-memo: the memo was not attached: ${appended.deny}`)
+  }
+}
+
+// Records the memo's mtime and asks the next compaction to attach the memo.
+const requestMemo = async ($: EngineInterface, path: string): Promise<void> => {
+  const mtime = await $.fs.stat(path).then(stat => stat.mtimeMs).catch(() => 0)
+  await update($, memoMtimeAtom, () => mtime)
+  await update($, ownWriteAtom, () => 0)
+  await update($, attachAtom, () => true)
+}
+
+// Reads the memo when it changed after the request. undefined: no fresh memo.
+const freshMemo = async ($: EngineInterface, path: string): Promise<string | undefined> => {
+  const before = await read($, memoMtimeAtom)
+  const after = await $.fs.stat(path).then(stat => stat.mtimeMs).catch(() => 0)
+  const memo = await $.fs.read(path).catch(() => '')
+
+  return isFreshMemo(memo, before, after, await read($, ownWriteAtom)) ? memo : undefined
+}
+
 export const memoPrompt = (path: string): string => `Write the content of this session to the file ${path}. Use the Write tool and give the absolute path. Overwrite the file if it exists. Use these four headings, with bullet points under each.
 
 ## Decisions
@@ -223,10 +314,65 @@ export const register: Register = on => {
   })
 
   // session.measure does not fire after a compaction. Read the usage again after it.
+  // After a requested memo was written, add the memo after the summary, so the model reads it.
   on('session.compact', async ($, e, next) => {
     const result = await next(e)
 
+    if (e.trigger === 'precompute' || e.agentId !== undefined || result.messages === undefined) {
+      return result
+    }
+
     $.clock.after(500, () => refreshPercent($))
+
+    // Attach only to the person's /compact. Keep the request for it.
+    // The button's own $.session.compact does not reach this hook (the engine skips a plugin's re-entry).
+    if (e.trigger !== 'manual' || !(await read($, attachAtom))) {
+      return result
+    }
+
+    await update($, attachAtom, () => false)
+
+    const path = await memoPathOf($)
+    const memo = path === undefined ? undefined : await freshMemo($, path).catch(() => undefined)
+
+    if (path === undefined || memo === undefined) {
+      void $.ui.toast('compact-memo: no new memo, so the memo was not attached')
+
+      return result
+    }
+
+    return { ...result, messages: withMemo(result.messages, memoMessage(path, memo)) }
+  })
+
+  // The memo file is shared by all sessions. Record the mtime of this session's own write.
+  on('tool.call', { tool: 'Write' }, async ($, e, next) => {
+    const result = await next(e)
+
+    if (e.agentId === undefined && result.deny === undefined && !result.isError) {
+      await recordOwnWrite($, e.file_path)
+    }
+
+    return result
+  })
+
+  on('tool.call', { tool: 'Edit' }, async ($, e, next) => {
+    const result = await next(e)
+
+    if (e.agentId === undefined && result.deny === undefined && !result.isError) {
+      await recordOwnWrite($, e.file_path)
+    }
+
+    return result
+  })
+
+  // A memo request belongs to one conversation. /clear, resume, branch and rewind cancel it.
+  on('session.load', async ($, e, next) => {
+    const result = await next(e)
+
+    if (result.skip === undefined) {
+      await update($, attachAtom, () => false)
+      await update($, pendingAtom, () => false)
+    }
 
     return result
   })
@@ -266,9 +412,11 @@ export const register: Register = on => {
       return { text: 'Cannot write the memo: HOME is not set.' }
     }
 
+    await requestMemo($, path)
+
     // Passed as a hidden message. The model reads it at the start of the next turn.
     return {
-      text: `Ready to write the memo to ${MEMO_PATH}. Send any message, and the model starts writing. When it finishes, run /compact.`,
+      text: `Ready to write the memo to ${MEMO_PATH}. Send any message, and the model starts writing. When it finishes, run /compact. The memo is attached after the summary.`,
       context: [memoPrompt(path)],
     }
   })
@@ -284,36 +432,49 @@ export const register: Register = on => {
     await update($, pendingAtom, () => false)
 
     if (e.reason !== 'answer') {
+      await update($, attachAtom, () => false)
+
       return result
     }
 
     const path = await memoPathOf($)
 
     if (path === undefined) {
+      await update($, attachAtom, () => false)
       void $.ui.toast('compact-memo: HOME is not set, so compact was cancelled')
 
       return result
     }
 
-    const before = await read($, memoMtimeAtom)
-    const after = await $.fs.stat(path).then(stat => stat.mtimeMs).catch(() => 0)
-    const hasMemo = await $.fs.read(path).then(text => text.trim().length > 0).catch(() => false)
-
     // An old memo from an earlier run does not count. The file must have changed in this turn.
-    if (!hasMemo || after <= before) {
+    if ((await freshMemo($, path).catch(() => undefined)) === undefined) {
+      await update($, attachAtom, () => false)
       void $.ui.toast('compact-memo: The memo was not written, so compact was cancelled')
 
       return result
     }
 
     // Run after the turn has fully ended. compact is refused while a turn is running.
-    $.clock.after(500, () =>
-      $.session
-        .compact({ instructions: COMPACT_INSTRUCTIONS(path) })
-        .then(() => refreshPercent($))
-        .then(() => $.ui.toast('compact-memo: compact finished'))
-        .catch(error => $.ui.toast(`compact-memo: compact failed: ${String(error)}`)),
-    )
+    $.clock.after(500, async () => {
+      try {
+        const compacted = await $.session.compact({ instructions: COMPACT_INSTRUCTIONS(path) })
+
+        if (compacted.skip !== undefined) {
+          void $.ui.toast(`compact-memo: compact was skipped: ${compacted.skip}`)
+
+          return
+        }
+
+        await refreshPercent($)
+        await appendMemo($, path)
+        void $.ui.toast('compact-memo: compact finished')
+      } catch (error) {
+        void $.ui.toast(`compact-memo: compact failed: ${String(error)}`)
+      } finally {
+        // A skipped or failed compaction must not leave the request for a later /compact.
+        await update($, attachAtom, () => false)
+      }
+    })
 
     return result
   })
@@ -353,14 +514,14 @@ export const register: Register = on => {
                     return
                   }
 
-                  const mtime = await $.fs.stat(path).then(stat => stat.mtimeMs).catch(() => 0)
-                  await update($, memoMtimeAtom, () => mtime)
+                  await requestMemo($, path)
                   await update($, pendingAtom, () => true)
                   await $.prompt.submit({ text: memoPrompt(path), asUser: true })
                 })
                 .catch(error => {
                   // A failed send must not leave the flag set, or the next ordinary turn would run compact.
                   void update($, pendingAtom, () => false)
+                  void update($, attachAtom, () => false)
                   void $.ui.toast(`compact-memo: send failed: ${String(error)}`)
                 })
             }}
