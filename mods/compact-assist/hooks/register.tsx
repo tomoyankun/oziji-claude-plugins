@@ -8,8 +8,6 @@ const pendingAtom = atom({ plugin: 'compact-assist', key: 'pending' } as const, 
 const memoMtimeAtom = atom({ plugin: 'compact-assist', key: 'memoMtime' } as const, 0)
 // A flag: attach the memo to the next /compact or button compaction of the main conversation.
 const attachAtom = atom({ plugin: 'compact-assist', key: 'attach' } as const, false)
-// A flag: the button's own $.session.compact call is running.
-const buttonCompactAtom = atom({ plugin: 'compact-assist', key: 'buttonCompact' } as const, false)
 // The memo file's mtime right after this session's Write or Edit tool wrote it. 0: not written by this session.
 const ownWriteAtom = atom({ plugin: 'compact-assist', key: 'ownWrite' } as const, 0)
 // Counts the threshold changes made by /compact-assist N in this session.
@@ -224,6 +222,25 @@ const recordOwnWrite = async ($: EngineInterface, filePath: string): Promise<voi
   }
 }
 
+// After the button's compaction, adds the memo as a row the model reads in the next turn.
+const appendMemo = async ($: EngineInterface, path: string): Promise<void> => {
+  const memo = await freshMemo($, path).catch(() => undefined)
+
+  if (memo === undefined) {
+    void $.ui.toast('compact-memo: no new memo, so the memo was not attached')
+
+    return
+  }
+
+  const appended = await $.session.append({
+    message: { type: 'user', content: [{ type: 'text', text: memoMessage(path, memo).text }] },
+  })
+
+  if ('deny' in appended && appended.deny !== undefined) {
+    void $.ui.toast(`compact-memo: the memo was not attached: ${appended.deny}`)
+  }
+}
+
 // Records the memo's mtime and asks the next compaction to attach the memo.
 const requestMemo = async ($: EngineInterface, path: string): Promise<void> => {
   const mtime = await $.fs.stat(path).then(stat => stat.mtimeMs).catch(() => 0)
@@ -307,10 +324,9 @@ export const register: Register = on => {
 
     $.clock.after(500, () => refreshPercent($))
 
-    // Attach only to the person's /compact or the button's compaction. Keep the request for those.
-    const isRequested = e.trigger === 'manual' || (e.trigger === 'plugin' && (await read($, buttonCompactAtom)))
-
-    if (!isRequested || !(await read($, attachAtom))) {
+    // Attach only to the person's /compact. Keep the request for it.
+    // The button's own $.session.compact does not reach this hook (the engine skips a plugin's re-entry).
+    if (e.trigger !== 'manual' || !(await read($, attachAtom))) {
       return result
     }
 
@@ -440,8 +456,6 @@ export const register: Register = on => {
 
     // Run after the turn has fully ended. compact is refused while a turn is running.
     $.clock.after(500, async () => {
-      await update($, buttonCompactAtom, () => true)
-
       try {
         const compacted = await $.session.compact({ instructions: COMPACT_INSTRUCTIONS(path) })
 
@@ -452,12 +466,12 @@ export const register: Register = on => {
         }
 
         await refreshPercent($)
+        await appendMemo($, path)
         void $.ui.toast('compact-memo: compact finished')
       } catch (error) {
         void $.ui.toast(`compact-memo: compact failed: ${String(error)}`)
       } finally {
         // A skipped or failed compaction must not leave the request for a later /compact.
-        await update($, buttonCompactAtom, () => false)
         await update($, attachAtom, () => false)
       }
     })
