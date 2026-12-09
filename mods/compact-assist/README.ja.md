@@ -15,13 +15,13 @@
 ## 動作
 
 - 使用率が60%以上(初期値。`/compact-assist N` で変更): 赤の「context N%:」と、ボタン「Save a memo and run /compact」を表示します。
-- ボタン: モデルに `~/.claude/compact-memo.md` を書かせます。メモを書いたターンの直後に、mod が `/compact` を自動で実行します。要約の指示には、メモをもう一度読むようモデルに伝える1文を含めます。
+- ボタン: モデルに `~/.claude/compact-memo.md` を書かせます。メモを書いたターンの直後に、mod が `/compact` を自動で実行します。mod は、要約の直後にメモの本文を追加します。モデルは、次のターンでメモを読みます。
 
 ## コマンド
 
 | コマンド | 動作 |
 | --- | --- |
-| `/compact-memo` | モデルにメモを書かせる。compact は実行しない |
+| `/compact-memo` | モデルにメモを書かせる。compact は実行しない。メモを書いた後に `/compact` を実行すると、mod は要約の直後にメモの本文を追加する。自動の compact と、ほかのプラグインが始めた compact では追加しない |
 | `/compact-assist` | 現在のしきい値を表示する |
 | `/compact-assist 50` | しきい値を50%に設定する(1〜100の整数)。`~/.claude/compact-assist.json` に保存する。現在のセッションにはすぐ反映する。開いている他のセッションには、次のセッション開始(新規、`/clear`、再開)で反映する |
 
